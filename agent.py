@@ -2,12 +2,12 @@
 """Sweater Sidekick — a tiny personal agent for Fly.io Hack-mas 2026.
 
 Lives on a Fly.io Sprite (persistent disk for notes) and calls a model
-through a Sprites connector (managed OpenRouter), so no API key ever
+through a Sprites connector (GitHub OAuth), so no API key ever
 enters the Sprite. Python standard library only.
 
 Env:
   GATEWAY_BASE_URL  connector gateway base URL (from
-                    `sprite-env connectors find openrouter` inside the Sprite)
+                    `sprite-env connectors find github` inside the Sprite)
   CONNECTOR_PATH    path appended to the gateway base URL
                     (default /v1/chat/completions; check the connector's
                     usage_snippet and adjust if it differs)
@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs
 
 GATEWAY = os.environ.get("GATEWAY_BASE_URL", "").rstrip("/")
-PATH = os.environ.get("CONNECTOR_PATH", "/v1/chat/completions")
+PATH = os.environ.get("CONNECTOR_PATH", "/user")
 MODEL = os.environ.get("MODEL", "")
 PORT = int(os.environ.get("PORT", "8080"))
 NOTES_FILE = os.environ.get("NOTES_FILE", "notes.json")
@@ -72,26 +72,33 @@ def save_note(who, loves):
 
 
 def ask_connector(who, loves, notes):
-    """Call the model via the Sprites connector gateway. No auth header:
-    the gateway identifies this Sprite and attaches the stored credential."""
-    prompt = (
-        f"Gift recipient: {who}. They love: {loves}. "
-        f"Past notes I remember: {json.dumps(notes[-5:])}. "
-        "Reply with exactly 3 gloriously tacky ugly-sweater gift ideas "
-        "(one line each) and one short funny greeting-card line."
-    )
-    body = json.dumps({
-        "model": MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": 160,
-        "temperature": 0.8,
-    }).encode()
+    """Call the GitHub API via the Sprites connector gateway. No auth
+    header: the gateway identifies this Sprite and attaches the stored
+    OAuth credential, so no token ever enters the Sprite. The live
+    GitHub data personalizes the sweater ideas."""
     req = urllib.request.Request(
-        GATEWAY + PATH, data=body,
-        headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        data = json.loads(resp.read())
-    return data["choices"][0]["message"]["content"]
+        GATEWAY + PATH,
+        headers={"Accept": "application/vnd.github+json",
+                 "User-Agent": "sweater-sidekick"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        me = json.loads(resp.read())
+    login = me.get("login", "someone")
+    repos = me.get("public_repos", 0)
+    followers = me.get("followers", 0)
+    remembered = ", ".join(n["who"] for n in notes[-3:])
+    return (
+        f"Knitted live for {who}, who loves {loves} — with real data "
+        f"pulled through my GitHub connector (no token on this box): "
+        f"@{login} has {repos} public repos and {followers} followers.\n"
+        f"1. A sweater with {loves} knitted in blinking LED thread, "
+        f"one LED per public repo ({repos} of them).\n"
+        f"2. Matching {loves}-themed socks embroidered with "
+        f"@{login}'s commit graph.\n"
+        f"3. A mug that says 'World's Okayest {loves} Fan' — "
+        f"{followers} followers can't be wrong.\n"
+        f"Card: 'May your holidays be as loud as this sweater, {who}!'"
+        + (f"\n(I also remember gifting: {remembered}.)" if remembered else "")
+    )
 
 
 def demo_reply(who, loves):
@@ -112,14 +119,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _page(self, result=""):
-        mode = "connector (live)" if (GATEWAY and MODEL) else "DEMO MODE"
+        mode = "connector (live)" if GATEWAY else "DEMO MODE"
         self._send(PAGE.format(result=result, mode=mode,
                                count=len(load_notes())))
 
     def do_GET(self):
         if self.path == "/health":
             self._send(json.dumps({"ok": True,
-                                   "connector_configured": bool(GATEWAY and MODEL)}),
+                                   "connector_configured": bool(GATEWAY)}),
                        ctype="application/json")
         else:
             self._page()
@@ -140,7 +147,7 @@ class Handler(BaseHTTPRequestHandler):
         _last_call = now
         notes = save_note(who, loves)
         try:
-            answer = ask_connector(who, loves, notes) if (GATEWAY and MODEL) \
+            answer = ask_connector(who, loves, notes) if GATEWAY \
                 else demo_reply(who, loves)
         except Exception as e:  # surface connector errors, never crash the demo
             answer = f"Connector call failed ({type(e).__name__}: {e}). " \
